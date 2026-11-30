@@ -1,10 +1,14 @@
 import { fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai/providers/faux'
 import type { FauxResponseFactory } from '@earendil-works/pi-ai/providers/faux'
 import { LiveDoc, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
+import type { ConversationId } from '@earendil-works/pi-durable'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { leaveNote, Notified } from '../server.ts'
+import { Messages } from '../../messages/api.ts'
+import { Subagents } from '../../subagents/api.ts'
+import { isOpen } from '../../../lib/message-state.shared.ts'
 import { context } from '../../../server/harness.ts'
 import { until } from '../../../test/helpers.ts'
 import {
@@ -123,6 +127,108 @@ it('does not repeat an answer the caller already received as a reply', async () 
   )
   expect(finished.map((entry) => entry.data)).toEqual([
     { from: other.id, title: expect.any(String), text: 'echo Published' },
+  ])
+})
+
+it('does not repeat an answer the caller already received as a subagent report', async () => {
+  const { server, release } = await notifyFixture()
+  const start = {
+    action: 'start',
+    label: 'reviewer',
+    task: 'First',
+    tools: ['read'],
+    background: true,
+  }
+  await ask(server, ROOT_CONVERSATION_ID, `CALLS ${JSON.stringify([['subagent', start]])}`)
+  const reports = async () =>
+    (await server.root.context(context)).entries.filter(
+      (entry) => entry.kind === 'subagents.report',
+    )
+  await until(async () => (await reports()).length === 1)
+  await server.root.waitForIdle(context)
+  const child = ((await reports())[0].data as { sender: ConversationId }).sender
+
+  const message = { action: 'message', id: child, text: 'HOLD' }
+  await ask(
+    server,
+    ROOT_CONVERSATION_ID,
+    `CALLS ${JSON.stringify([
+      ['subagent', message],
+      ['notify', { id: child }],
+    ])}`,
+  )
+  await server.root.waitForIdle(context)
+  expect(await kinds(server, ROOT_CONVERSATION_ID)).not.toContain('lineage.finished')
+
+  release()
+  await until(async () => (await reports()).length === 2)
+  await server.root.waitForIdle(context)
+  expect((await reports())[1].data).toMatchObject({
+    sender: child,
+    body: expect.stringContaining('echo HOLD'),
+  })
+  expect(await kinds(server, ROOT_CONVERSATION_ID)).not.toContain('lineage.finished')
+})
+
+it("returns a parent's message to its own subagent once, as the subagent's report", async () => {
+  // #1283231 got its designer's answer twice: as a board.reply to message 833, steered into the designer's running
+  // run, and as the report of that run (entries 1285162 and 1285178).
+  const { server, release } = await notifyFixture()
+  const start = {
+    action: 'start',
+    label: 'designer',
+    task: 'HOLD',
+    tools: ['read'],
+    background: true,
+  }
+  await ask(server, ROOT_CONVERSATION_ID, `CALLS ${JSON.stringify([['subagent', start]])}`)
+  const childOf = async () =>
+    Object.values(
+      (await server.harness.snapshot(Subagents, ROOT_CONVERSATION_ID, context))?.agents ?? {},
+    )[0]?.conversationId
+  await until(async () => (await childOf()) !== undefined)
+  const child = await childOf()
+  await until(
+    async () => (await server.harness.snapshot(LiveDoc, child, context))?.run !== undefined,
+  )
+  await server.root.waitForIdle(context)
+  const answers = async () =>
+    (await server.root.context(context)).entries.filter(
+      (entry) => entry.kind === 'subagents.report' || entry.kind === 'board.reply',
+    )
+  const log = async () =>
+    (await server.harness.snapshot(Messages, ROOT_CONVERSATION_ID, context))!.messages
+
+  const carrying = async (text: string) =>
+    (await answers()).filter((entry) =>
+      JSON.stringify(entry.data).includes(`Message from #1:\\n${text}`),
+    )
+  await ask(
+    server,
+    ROOT_CONVERSATION_ID,
+    `SEND ${JSON.stringify({ to: `#${child}`, text: 'Busy' })}`,
+  )
+  release()
+  await until(async () => (await carrying('Busy')).length > 0)
+  await server.harness.waitForIdle(context)
+  await ask(
+    server,
+    ROOT_CONVERSATION_ID,
+    `SEND ${JSON.stringify({ to: `#${child}`, text: 'Idle' })}`,
+  )
+  await until(async () => (await carrying('Idle')).length > 0)
+  await server.harness.waitForIdle(context)
+
+  for (const text of ['Busy', 'Idle'])
+    expect((await carrying(text)).map((entry) => entry.kind)).toEqual(['subagents.report'])
+  expect((await answers()).map((entry) => entry.kind)).not.toContain('board.reply')
+  // Nothing waits on either message: neither is open, and each holds the answer that was reported.
+  const sent = (await log()).filter((message) => message.from === ROOT_CONVERSATION_ID)
+  expect(
+    sent.map((message) => [message.text, isOpen(message), message.answer !== undefined]),
+  ).toEqual([
+    ['Busy', false, true],
+    ['Idle', false, true],
   ])
 })
 

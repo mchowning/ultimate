@@ -18,16 +18,17 @@ import type {
 import { ConversationsApi } from '../conversations/api.ts'
 import { WorkspacesApi } from '../workspaces/api.ts'
 import { scanNonterminalTasks } from './tasks.ts'
-import { isOpen } from '../../lib/message-state.ts'
+import { answerText } from './answer.ts'
+import { isOpen } from '../../lib/message-state.shared.ts'
 import type { LandingOutput, Owner, Serves } from './addresses.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { Standing, SubagentsApi } from '../subagents/api.ts'
+import { ChildFailures, Standing, SubagentsApi } from '../subagents/api.ts'
 import { locate, postAction } from '../../lib/remote.ts'
 import { Messages, MessageSent } from './api.ts'
 import type { Message } from './api.ts'
-import { imagesOf } from '../../lib/entries.ts'
+import { imagesOf } from '../../lib/entries.shared.ts'
 import { append, terminal } from './log.ts'
-import { EarlyReplies, remoteLabel, sameOwner, Serving, servesLine } from './addresses.ts'
+import { EarlyReplies, parentOf, remoteLabel, sameOwner, Serving, servesLine } from './addresses.ts'
 import { MessageEntry, ReplyEntry } from '../entries/api.ts'
 import { asleepUntilSettled, notify, settledSubmission, signalSettled } from '../../lib/settled.ts'
 
@@ -98,16 +99,19 @@ export function delivery(host: ExtensionHost) {
             delivery: task.input.note ? 'note' : task.input.steer ? 'steer' : 'followUp',
             ...(replayStableImages.length ? { images: replayStableImages.length } : {}),
             ...(m.remote ? { remote: m.remote } : {}),
+            ...(m.login ? { login: m.login } : {}),
           },
         }
 
         const serves = await host.harness().commit((tx) => servesLine(tx, m.from, m.to), ctx)
+        const fromParent =
+          typeof m.from === 'number' && (await parentOf(host, m.to, ctx)) === m.from
 
         const answeredQuestionLabel =
           m.from === 'user' && m.re !== undefined ? `Answer to message ${m.re}:\n` : ''
         const body = task.input.note
           ? `Note from ${task.input.fromLabel} (one-way update, no answer goes back):\n${m.text}${serves}`
-          : `Message from ${task.input.fromLabel}${m.from === 'remote' ? " (another project's Ultimate, not the user)" : ''}:\n${answeredQuestionLabel}${m.text}${m.reply ? `\nAnswer here; your answer is sent to ${task.input.fromLabel} automatically. Do not use message to reply.` : `\nOne-way message: ${task.input.fromLabel} expects no answer, and your answer here is not sent to it. If it needs to hear from you, message it.`}${serves}`
+          : `Message from ${task.input.fromLabel}${m.from === 'remote' ? " (another project's Ultimate, not the user)" : ''}:\n${answeredQuestionLabel}${m.text}${fromParent ? `\nYour final answer reaches ${task.input.fromLabel} as your report.` : m.reply ? `\nAnswer here; your answer is sent to ${task.input.fromLabel} automatically. Do not use message to reply.` : `\nOne-way message: ${task.input.fromLabel} expects no answer, and your answer here is not sent to it. If it needs to hear from you, message it.`}${serves}`
         const content = replayStableImages.length
           ? [{ type: 'text' as const, text: body }, ...replayStableImages]
           : body
@@ -248,12 +252,21 @@ export function delivery(host: ExtensionHost) {
             }
             return terminal
           }
+          const watchdogTakesTheUsersFailedRun =
+            m.from === 'user' &&
+            settled.status === 'unanswered' &&
+            host.want(ChildFailures)?.holds(settled.reason) === true
+          if (watchdogTakesTheUsersFailedRun) {
+            if (original) {
+              original.state = 'answered'
+              if (settled.entry !== undefined) original.entry = settled.entry
+            }
+            return terminal
+          }
           const model =
             answer === undefined ? undefined : (await tx.entry(AssistantEntry, answer))?.model?.[0]
           const text =
-            model?.role === 'assistant'
-              ? model.content.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('')
-              : ''
+            answer === undefined ? '' : await answerText(tx, settled.conversationId, answer)
           const failed =
             !text.trim() ||
             model?.role !== 'assistant' ||
@@ -457,7 +470,7 @@ export function delivery(host: ExtensionHost) {
                   { kind: 'tell', key: m.remote.key },
                   `tell to ${remoteLabel(m.remote)}`,
                 )
-              else await sender.submit(tx, draft)
+              else await sender.admit(tx, draft)
             }
             const stored = (await tx.doc(Messages, ROOT_CONVERSATION_ID)).messages.find(
               (item) => item.id === m.id,
@@ -498,9 +511,9 @@ export async function submitOutput(
   reservation?: LandingOutput,
 ) {
   const primary = (await tx.doc(Standing, ROOT_CONVERSATION_ID)).ultimate
-  if (to.id !== primary) return to.submit(tx, draft)
+  if (to.id !== primary) return to.admit(tx, draft)
   const { owners } = await tx.doc(Serving, ROOT_CONVERSATION_ID)
-  const submission = await to.submit(tx, draft)
+  const submission = await to.admit(tx, draft)
   let tracksSubmission = false
   for (const record of Object.values(owners)) {
     if (
@@ -658,12 +671,15 @@ export async function sendResult(
       reply: false,
       steer: true,
     })
+  const askerConcluded =
+    typeof request.from === 'number' &&
+    (await host.need(ConversationsApi).concludedIn(tx)).has(request.from)
   await tx.createTask(
     delivery(host),
     {
       message: remote ? (original ?? message) : message,
       steer: true,
-      note: false,
+      note: askerConcluded,
       fromLabel: `#${from} (@ultimate)`,
       toLabel: remote ? remoteLabel(remote) : `#${request.from}`,
       ...(remote ? { reply: { message, failed: failed ?? false } } : {}),
