@@ -107,7 +107,14 @@ export async function addCheckout(
 
 export async function clearCheckout(source: string, pathReservedByPreparation: string) {
   if (await listed(source, pathReservedByPreparation))
-    await git(source, 'worktree', 'remove', '--force', '--force', pathReservedByPreparation)
+    await git(
+      { cwd: source, timeout: slowGitTimeoutMs },
+      'worktree',
+      'remove',
+      '--force',
+      '--force',
+      pathReservedByPreparation,
+    )
   await rm(pathReservedByPreparation, { recursive: true, force: true })
   await git(source, 'worktree', 'prune')
 }
@@ -120,10 +127,17 @@ export async function removeCheckout(
 ) {
   const { remove } = layout(settings)
   if (remove === undefined) {
-    await git(source, 'worktree', 'remove', path)
+    await git({ cwd: source, timeout: slowGitTimeoutMs }, 'worktree', 'remove', path)
     return
   }
-  if (await git(path, 'status', '--porcelain', '--untracked-files=all'))
+  if (
+    await git(
+      { cwd: path, timeout: slowGitTimeoutMs },
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+    )
+  )
     throw new Error(
       `'${path}' contains modified or untracked files; isolates.worktree.remove was not run`,
     )
